@@ -17,7 +17,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SRC = ["mfiu.sv", "trip_row.sv", "trgt_sub.sv", "trgs_row.sv", "trapezoid_top.sv"]
-NROWS, NMUL = 4, 16            # keep in sync with tb_top.sv (used only for utilization)
+import json as _json
+_HW = _json.load(open(HERE / "parameters.json"))["hardware"]   # single source of truth for hardware params
+NROWS, NMUL = _HW["NROWS"], _HW["NMUL"]
+HWDEFS = [f"-Ptb_top.{k}={_HW[k]}" for k in ["NROWS", "KT", "RA", "CB", "NMUL", "W"]]
 MODES = ["DENSE", "TRIP", "TRGT", "TRGS"]
 
 
@@ -71,7 +74,7 @@ def main():
 
     # ---- 2. full sweep (all four dataflows); tb_top writes sweep.csv into cwd ----
     print("[2/3] density sweep, 4 dataflows (tb_top, ~2 min) ...", flush=True)
-    rc, _ = sh(["iverilog", "-g2012", "-o", str(out / "tb_top.vvp"), *src, str(HERE / "tb_top.sv")],
+    rc, _ = sh(["iverilog", "-g2012", "-o", str(out / "tb_top.vvp"), *HWDEFS, *src, str(HERE / "tb_top.sv")],
                out, out / "compile_sweep.log")
     if rc == 0:
         _, txt = sh(["vvp", str(out / "tb_top.vvp")], out, out / "sweep.log")

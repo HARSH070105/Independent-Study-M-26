@@ -1,0 +1,10 @@
+gmean normalized performance: {'Dense IP (TPU-like)': 0.125, 'TrIP': 0.883, 'TrGT': 0.657, 'TrGS': 0.249}
+wrote /Users/harsh/Desktop/Independent-Study-M-26/Trapezoid/results/20261211_081444/fig_3d_best_dataflow.png
+wrote /Users/harsh/Desktop/Independent-Study-M-26/Trapezoid/results/20261211_081444/fig_3d_cycles_surface.png
+wrote /Users/harsh/Desktop/Independent-Study-M-26/Trapezoid/results/20261211_081444/fig_heatmaps.png
+wrote /Users/harsh/Desktop/Independent-Study-M-26/Trapezoid/results/20261211_081444/fig_perf_by_dataflow.png
+wrote /Users/harsh/Desktop/Independent-Study-M-26/Trapezoid/results/20261211_081444/fig_utilization.png
+/Users/harsh/Library/Python/3.9/lib/python/site-packages/mpl_toolkits/mplot3d/art3d.py:1239: RuntimeWarning: divide by zero encountered in matmul
+  shade = ((normals / np.linalg.norm(normals, axis=1, keepdims=True))
+/Users/harsh/Library/Python/3.9/lib/python/site-packages/mpl_toolkits/mplot3d/art3d.py:1239: RuntimeWarning: overflow encountered in matmul
+  shade = ((normals / np.linalg.norm(normals, axis=1, keepdims=True))

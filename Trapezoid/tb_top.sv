@@ -2,8 +2,9 @@
 // against a reference matmul, and writes a performance sweep to sweep.csv.
 `timescale 1ns/1ps
 module tb_top;
-    localparam MAXM=32, MAXK=32, MAXN=32, DW=16, ACC=40;
-    localparam NROWS=4, KT=16, RA=4, CB=4, NMUL=16, W=16;
+    parameter MAXM=32, MAXK=32, MAXN=32;
+    localparam DW=16, ACC=40;
+    parameter NROWS=4, KT=16, RA=4, CB=4, NMUL=16, W=2;
     localparam ROWB = MAXN*ACC;
 
     reg clk = 0, rst = 1, start = 0; reg [1:0] mode = 0;

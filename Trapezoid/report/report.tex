@@ -1,0 +1,458 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,amssymb,xcolor,float,enumitem,longtable,array}
+\usepackage{caption,subcaption,listings}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!60!black,citecolor=blue!50!black]{hyperref}
+\graphicspath{{figs/}{figs/paper/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=1pt,topsep=2pt,parsep=0pt}
+\setlength{\parskip}{2pt}\setlength{\emergencystretch}{3em}\setlength{\floatsep}{8pt plus 2pt minus 2pt}\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{0.9}\renewcommand{\bottomfraction}{0.9}\renewcommand{\textfraction}{0.1}\renewcommand{\floatpagefraction}{0.8}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,numbers=left,numberstyle=\tiny,columns=fullflexible,keywordstyle=\color{blue!60!black},commentstyle=\color{green!40!black},language=Verilog,morekeywords={always,module,endmodule,function,endfunction,automatic,parameter,localparam}}
+\newcommand{\nnz}{\mathrm{nnz}}
+\newcommand{\density}{d}
+\newcommand{\repo}{\url{https://github.com/HARSH070105/Independent-Study-M-26}}
+
+\begin{document}
+\thispagestyle{empty}
+\begin{center}
+{\LARGE\bfseries Implementation of Trapezoid\par}
+\vspace{0.3cm}
+{\large A Versatile Accelerator for Dense and Sparse Matrix Multiplication:\\ RTL implementation, audit against the ISCA'24 paper, and evaluation on real LLM workloads\par}
+\vspace{0.5cm}
+{\large Harsh Kapoor\par}
+\vspace{0.1cm}
+{\large Roll No.\ 2023112004\par}
+\vspace{0.1cm}
+{\normalsize Independent Study under Prof.\ Priyesh\par}
+\vspace{0.1cm}
+{\normalsize December 2026\par}
+\end{center}
+\vspace{0.3cm}
+\begin{abstract}
+\noindent \noindent Trapezoid (Yang, Emer, Sanchez; ISCA 2024) is a matrix-multiplication accelerator that supports \emph{four} dataflows on one 2-D spatial array: a dense inner product (Dense IP), a new multi-fiber inner product for mildly sparse inputs (\textbf{TrIP}), and two new Gustavson dataflows for highly sparse inputs, one that streams rows of $B$ temporally (\textbf{TrGT}) and one that streams them spatially (\textbf{TrGS}). This report documents (i) a parameterised, cycle-level SystemVerilog model of all four dataflows with reference-checked testbenches; (ii) an audit of that model against the paper, which found and fixed several defects and fidelity gaps (most importantly a TrGS model that was insensitive to the sparsity of $B$, a TrGT model with free multi-pass partial sums and pipeline bubbles, and silent livelocks for illegal parameter combinations); (iii) a synthetic density sweep reproducing the qualitative dataflow-selection behaviour of the paper; and (iv) an evaluation on \textbf{624 real workloads} extracted from Qwen2.5-0.5B, Gemma-3-270m and TinyLlama-1.1B (pruned weights, thresholded activations, and attention), including an \emph{emulation} of the DeepSeek Sparse Attention (DSA) top-$k$ pattern. Across the real workloads, choosing the best of the four dataflows per operation gives a geometric-mean speedup of $2.4\times$ (pruned weights), $4.8\times$ (sparse weights $\times$ sparse activations) and up to $5.3\times$ (DSA-style attention at 3.1\% selected keys) over the dense inner-product baseline on the same array, and every simulated tile is bit-exact against a reference matmul. All code, results and this report are in the repository: \repo\ (directory \texttt{Trapezoid/}).
+\end{abstract}
+\newpage
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Introduction and motivation}
+%=====================================================================
+Matrix multiplication $C = A\times B$ with $A\in\mathbb{R}^{M\times K}$, $B\in\mathbb{R}^{K\times N}$ dominates deep learning, graph analytics and scientific computing. The matrices involved span a huge range of \emph{density} $d=\nnz/(\text{rows}\times\text{cols})$:
+\begin{center}
+\small\begin{tabular}{@{}p{3.2cm}p{2.5cm}p{9.5cm}@{}}\toprule
+Class & Density & Typical source\\\midrule
+Dense (D) & $d=100\%$ & GEMMs, un-pruned LLM layers\\
+Mildly sparse (MS) & $1\% < d < 90\%$ & pruned DNN weights, ReLU/thresholded activations, causal attention\\
+Highly sparse (HS) & $d<1\%$ & graphs, FEM matrices, top-$k$ sparse attention at long context\\\bottomrule
+\end{tabular}
+\end{center}
+Prior accelerators each target one band: TPU-style arrays (dense), SIGMA/DSTC (mildly sparse), Flexagon/Gamma (highly sparse). A single operation sequence in one application (e.g.\ sparse weights $\times$ dense activations in one layer, and sparse attention in the next) crosses bands, so a fixed-dataflow design loses performance somewhere. Trapezoid's thesis is to treat the \emph{dataflow as an architectural parameter} and reuse one spatial fabric for four dataflows. This project implements that idea in RTL, checks it against the paper, and measures what it buys on real model tensors.
+
+\paragraph{What was asked / what was delivered.} The goals were: (1) a Trapezoid RTL implementation, tested; (2) fix it where results disagree with the paper, and explain why; (3) improvements and extras; (4) tests on real models (Qwen, Gemma, DeepSeek-style sparse attention), with visualisation of how operands flow and of performance. Section~\ref{sec:summary} maps each goal to its section.
+
+%=====================================================================
+\section{Background: matrix-multiplication dataflows}
+%=====================================================================
+All dataflows compute the same sum
+\begin{equation}
+C_{ij}=\sum_{k=0}^{K-1} A_{ik}B_{kj},
+\end{equation}
+and differ only in the \emph{loop order} (which index is outermost/innermost) and hence in what is reused, what is reduced spatially, and which zero products can be skipped. For sparse inputs, only \emph{effectual} multiplications matter:
+\begin{equation}
+\text{effMACs}=\sum_{i,j,k}\mathbb{1}[A_{ik}\neq 0]\,\mathbb{1}[B_{kj}\neq 0]\;\approx\; M K N\, d_A d_B \quad(\text{independent random sparsity}).
+\end{equation}
+\begin{description}[leftmargin=2.2cm,labelwidth=2cm]
+\item[Inner product (IP)] loop order $i,j,k$ (reduction innermost): each output $C_{ij}$ is one dot product of a row of $A$ with a column of $B$. Sparsity forces an \emph{intersection} of the two index lists (only matching $k$ are useful). Intersections are cheap for dense/mildly-sparse data, expensive and mostly ineffectual for very sparse data.
+\item[Outer product (OP)] loop order $k,i,j$: each $k$ gives a rank-1 update; produces many partial products that must be merged (large partial-sum traffic).
+\item[Gustavson (row-wise)] loop order $i,k,j$: row $i$ of $C$ is the linear combination $C_{i,:}=\sum_{k:A_{ik}\neq0}A_{ik}\,B_{k,:}$ of the rows of $B$ selected by the nonzeros of row $i$ of $A$. No wasted intersections and good reuse of rows of $B$, but needs a merge/reduction of coordinate-sorted fibres. This is the dataflow used by Gamma and Flexagon, and, in two spatial variants, by Trapezoid for HS inputs.
+\end{description}
+Figure~\ref{fig:ipcompare} (paper Fig.~8) shows why plain IP is poor for MS$\times$MS: TPU does one row of $A$ and one column of $B$ per PE row per cycle, wasting most multipliers on zeros; SIGMA packs several sparse $A$ rows; Trapezoid's TrIP additionally streams \emph{several columns of $B$} and intersects them, keeping 100\% of the multipliers busy in the example.
+\begin{figure}[!htb]\centering
+\includegraphics[width=0.85\linewidth]{fig08_ipcompare.png}
+\caption{IP-based dataflows on an MS$\times$MS multiplication (reproduced from the Trapezoid paper, Fig.~8). Red boxes = work done by one PE row in one cycle; dark squares = effectual MACs.}\label{fig:ipcompare}
+\end{figure}
+
+%=====================================================================
+\section{The Trapezoid architecture}
+%=====================================================================
+Trapezoid builds on a 2-D spatial array of PE rows (128 rows $\times$ 128 FP32 multipliers at 1\,GHz $=$ 32 TFLOP/s, 2\,TB/s HBM, 16\,MB cache in the paper's Table~I). Each PE row (Fig.~\ref{fig:arch}) contains a \emph{multi-fibre intersection unit} (MFIU), A- and B-distribution networks (Benes), $N_{mul}$ multipliers, a merge-reduction tree (MRN, adapted from Flexagon) and a small banked local buffer; all rows share a multi-level cache hierarchy that raises gather bandwidth for Gustavson dataflows.
+\begin{figure}[!htb]\centering
+\begin{subfigure}{0.40\linewidth}\includegraphics[width=\linewidth]{fig05_arch.png}\caption{Array overview (paper Fig.~5)}\end{subfigure}\hfill
+\begin{subfigure}{0.58\linewidth}\includegraphics[width=\linewidth]{fig06_peRow.png}\caption{PE row microarchitecture (paper Fig.~6)}\end{subfigure}
+\caption{Trapezoid hardware (reproduced from the paper).}\label{fig:arch}
+\end{figure}
+The same hardware serves four dataflows, which the paper maps to sparsity classes:
+\begin{center}
+\small\begin{tabular}{@{}l p{1.5cm} p{2.4cm} p{9.3cm}@{}}\toprule
+Mode & Dataflow & Input class & Key idea\\\midrule
+0 & Dense IP & D$\times$D & TPU-style dot products; MRN performs the spatial reduction\\
+1 & \textbf{TrIP} & MS$\times$D, MS$\times$MS & MFIU intersects up to $4$ rows of $A$ with up to $4$ columns of $B$ (16 fibre intersections) and packs effectual MACs\\
+2 & \textbf{TrGT} & HS$\times$HS & Gustavson, rows of $B$ processed \emph{temporally} by a PE \emph{subrow}; merge tree emits one output coordinate per cycle\\
+3 & \textbf{TrGS} & HS$\times$MS, HS$\times$D & Gustavson, rows of $B$ processed \emph{spatially} across the multipliers of a PE row; $W$ nonzeros/cycle from the cache\\\bottomrule
+\end{tabular}
+\end{center}
+
+%---------------------------------------------------------------------
+\subsection{Dense IP (D$\times$D)}
+%---------------------------------------------------------------------
+Elements of $A$ sit in the PE-row registers (stationary); columns of $B$ are streamed through successive PE rows; each multiplier forms one product and the MRN reduces the $N_{mul}$ products of one dot product spatially (Fig.~\ref{fig:dense}). With $N_{rows}$ PE rows, $N_{mul}$ multipliers (K-tile $K_T=N_{mul}$), the ideal compute time is
+\begin{equation}
+T_{dense}\;=\;\Big\lceil \tfrac{M}{N_{rows}}\Big\rceil\cdot\Big\lceil \tfrac{K}{K_T}\Big\rceil\cdot N \quad\text{cycles},\qquad \text{independent of sparsity.}\label{eq:dense}
+\end{equation}
+For $M=16,K=32,N=32$, $N_{rows}=4$, $K_T=16$: $4\cdot2\cdot32=256$ cycles; our RTL measures 273 (constant control overhead, Section~\ref{sec:audit}).
+\begin{figure}[!htb]\centering\includegraphics[width=0.55\linewidth]{fig07_denseIP.png}
+\caption{Dense IP on a 4-multiplier PE row (paper Fig.~7).}\label{fig:dense}\end{figure}
+
+%---------------------------------------------------------------------
+\subsection{TrIP: multi-fibre inner product (MS$\times$D, MS$\times$MS)}
+%---------------------------------------------------------------------
+\paragraph{Loop nest (paper Fig.~9).} The $N$ loop is split \emph{dynamically} (groups of $B$ columns streamed together), the $M$ loop \emph{statically} (rows of $A$ resident), with $K$ unrolled across multipliers:
+\begin{center}\includegraphics[width=0.78\linewidth]{fig09_trip_loopnest.png}\end{center}
+\paragraph{Multi-fibre intersection unit (MFIU, paper Fig.~11).} For $R_A$ rows of $A$ and $C_B$ columns of $B$ (paper: $4\times4$), within one $K$-tile of width $K_T$, with bitmasks $a^{(r)}\in\{0,1\}^{K_T}$, $b^{(c)}\in\{0,1\}^{K_T}$:
+\begin{align}
+e^{(r,c)} &= a^{(r)}\,\&\,b^{(c)} &&\text{(pairwise AND: effectual $k$)}\\
+p^{(r,c)}_k &= \textstyle\sum_{k'\le k} e^{(r,c)}_{k'} &&\text{(prefix sum)}\\
+\text{slot}(r,c,k)&= \text{base}(r,c)+p^{(r,c)}_k-1 &&\text{(multiplier index)}\\
+\text{base}(r,c)&= \textstyle\sum_{(r',c')<(r,c)}\big|e^{(r',c')}\big| &&\text{(row-major in $(r,c)$)}
+\end{align}
+Every set bit of $e^{(r,c)}_k$ is routed to a multiplier slot with routing metadata $(r,c,k)$; the A- and B-distribution networks use this to bring $A_{r,k}$ and $B_{k,c}$ to that multiplier, and the MRN reduces the products belonging to the same $(r,c)$ (they are contiguous by construction). Dynamic packing chooses the number of $B$ columns $c_b\le C_B$ streamed per cycle as the largest value such that
+\begin{equation}
+\sum_{r}\sum_{c<c_b}\big|a^{(r)}\&b^{(c)}\big|\;\le\;N_{mul},
+\end{equation}
+so that no cycle overflows the multipliers. The cost model for TrIP on one row group is therefore
+\begin{equation}
+T_{TrIP}\approx \sum_{kt}\ \sum_{\text{subset }s}\ \Big\lceil \tfrac{N}{\bar c_b}\Big\rceil,\qquad 1\le \bar c_b\le C_B ,
+\end{equation}
+which makes explicit the \textbf{floor} $N/C_B$ cycles per row subset and K-tile even when $B$ is empty: the paper's hardware cannot pack more than $C_B=4$ columns/cycle, and the paper itself notes TrIP is limited to $\sim$2 columns on denser $B$. Fig.~\ref{fig:trip} (paper Fig.~10) walks through a sparse example.
+\begin{figure}[!htb]\centering
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{fig10_trip_example.png}\caption{TrIP on MS$\times$MS (paper Fig.~10)}\end{subfigure}\hfill
+\begin{subfigure}{0.50\linewidth}\includegraphics[width=\linewidth]{fig11_mfiu.png}\caption{MFIU structure (paper Fig.~11)}\end{subfigure}
+\caption{TrIP walkthrough and the multi-fibre intersection unit.}\label{fig:trip}\end{figure}
+
+%---------------------------------------------------------------------
+\subsection{TrGT: Gustavson with temporal rows of $B$ (HS$\times$HS)}
+%---------------------------------------------------------------------
+For HS$\times$HS the intersections of IP are almost all ineffectual, so TrGT computes $C_{i,:}=\sum_{k:\,A_{ik}\neq0}A_{ik}B_{k,:}$ using Gustavson. Each PE row is split into four \emph{subrows}; each subrow owns $M_S=N_{mul}/4$ multipliers, one local-buffer bank and a radix-$M_S$ merge tree. The selected rows of $B$ are coordinate-sorted \emph{fibres} held in FIFOs; the merge tree compares the heads, emits the smallest column coordinate $n_{min}$, and accumulates every head with that coordinate:
+\begin{equation}
+n_{min}=\min_{k\in\mathcal{P}}\operatorname{head}(B_{k,:}),\qquad C_{i,n_{min}}\mathrel{+}=\sum_{k\in\mathcal{P}:\ B_{k,n_{min}}\neq0}A_{ik}B_{k,n_{min}}.
+\end{equation}
+Fibres are processed \emph{temporally} (one element per cycle per fibre) which gives 1 MAC/cycle/subrow \emph{per matching fibre head} but minimal memory traffic---the key to HS. If row $i$ of $A$ has more than $M_S$ nonzeros, it is processed in \textbf{passes}; from the second pass on, the \emph{partial C fibre} produced so far re-enters the merge tree as one additional input fibre, so a pass admits only $M_S-1$ new rows of $B$:
+\begin{equation}
+\#\text{passes}(a)=1+\Big\lceil \tfrac{\max(0,\,a-M_S)}{M_S-1}\Big\rceil,\qquad a=\nnz(A_{i,:}),
+\end{equation}
+\begin{equation}
+T_{TrGT}(i)\;\approx\;\sum_{\text{passes }p}\Big|\ \bigcup_{k\in\mathcal{P}_p}\operatorname{coords}(B_{k,:})\ \cup\ \operatorname{coords}(C^{(p-1)}_{i,:})\Big| ,
+\end{equation}
+i.e.\ one cycle per distinct output coordinate in the union, and 16 independent subrows work on different rows of $A$ in parallel (greedy dispatch).
+\begin{figure}[!htb]\centering
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{fig14_trgt_loopnest.png}\caption{Loop nest (Fig.~14)}\end{subfigure}\hfill
+\begin{subfigure}{0.50\linewidth}\includegraphics[width=\linewidth]{fig15_trgt_example.png}\caption{HS$\times$HS example (Fig.~15)}\end{subfigure}
+\caption{TrGT (paper figures).}\label{fig:trgt}\end{figure}
+
+%---------------------------------------------------------------------
+\subsection{TrGS: Gustavson with spatial rows of $B$ (HS$\times$MS, HS$\times$D)}
+%---------------------------------------------------------------------
+When $B$ is mildly sparse or dense, a row of $B$ has many nonzeros, so a whole PE row (not a subrow) computes one row of $C$ and the $N$ dimension is mapped \emph{spatially}: each multiplier owns one output column. For each nonzero $A_{ik}$ (broadcast through the A-distribution network) the cache delivers up to $W$ contiguous nonzeros of $B_{k,:}$ per cycle (paper: $W=16$ words for 128 multipliers), the B-distribution network routes each to the multiplier that owns its column coordinate, and products accumulate in per-column registers. Coordinate-space tiling on $N$ with tile $N_T=N_{mul}$ gives
+\begin{equation}
+T_{TrGS}(i)=\sum_{t=0}^{\lceil N/N_T\rceil-1}\ \sum_{k:\,A_{ik}\neq0}\ \Big\lceil\tfrac{\nnz\!\big(B_{k,\,tN_T:(t+1)N_T}\big)}{W}\Big\rceil ,\qquad \text{(empty row tile }\Rightarrow\text{ 0 cycles).}\label{eq:trgs}
+\end{equation}
+This gives $\min(W,\cdot)$ MACs/cycle per PE row---$4\times$ the 1 MAC/cycle/subrow of TrGT in the paper's configuration. It is \emph{not} suited to MS$\times$MS (the paper states this explicitly): it treats $N$ as a dense dimension so rows of $B$ with few nonzeros waste lanes, and in our compute-only model it loses to TrIP whenever $B$ is not extremely sparse. Its advantage in the paper is \textbf{memory-system}-level: higher arithmetic intensity per cache access in the memory-bound HS$\times$MS/D regime (Fig.~21 of the paper: ``TrGS takes over when moving left on the roofline''), which a compute-only RTL model cannot show on its own (Section~\ref{sec:limits}).
+\begin{figure}[!htb]\centering
+\begin{subfigure}{0.47\linewidth}\includegraphics[width=\linewidth]{fig16_trgs_loopnest.png}\caption{Loop nest (Fig.~16)}\end{subfigure}\hfill
+\begin{subfigure}{0.50\linewidth}\includegraphics[width=\linewidth]{fig17_trgs_example.png}\caption{HS$\times$MS example (Fig.~17)}\end{subfigure}
+\caption{TrGS (paper figures).}\label{fig:trgs}\end{figure}
+
+%=====================================================================
+\section{RTL implementation}
+%=====================================================================
+\subsection{Repository layout and module map}
+Everything is under \texttt{Trapezoid/} in the repository:\\ \repo.
+\begin{center}\small
+\begin{tabular}{@{}p{4.1cm}p{1.8cm}p{9.2cm}@{}}\toprule
+File & Paper & Role\\\midrule
+\texttt{mfiu.sv} & III-B, Fig.~11 & pairwise AND, prefix-sum slot assignment, routing metadata\\
+\texttt{trip\_row.sv} & III-A/B & PE row for Dense IP (mode 0) and TrIP (mode 1): dynamic column packing, row-subset packing, segmented reduction, banked output buffer\\
+\texttt{trgt\_sub.sv} & III-C & TrGT subrow: fibre-head merge tree, $M_S$ multipliers, multi-pass with partial-fibre re-merge\\
+\texttt{trgs\_row.sv} & III-D & TrGS PE row: spatial $B$ rows, $W$ nonzeros/cycle, $N$-tiling\\
+\texttt{trapezoid\_top.sv} & III & dynamic row dispatch to idle units, C write-back, aggregated counters\\
+\texttt{tb\_dense, tb\_trip, tb\_trgt, tb\_trgs} & --- & per-engine reference-checked unit testbenches\\
+\texttt{tb\_top.sv}, \texttt{tb\_workload.sv} & --- & system sweep (8$\times$8 densities, 4 modes) / generic real-tile testbench\\
+\texttt{run\_all.py}, \texttt{run\_sweep.py}, \texttt{run\_workloads.py} & --- & drivers (compile, simulate, check, tabulate)\\
+\texttt{plot\_results.py}, \texttt{plot\_workloads.py} & IV/V & figures\\
+\texttt{workloads/} & --- & real-model extraction (\texttt{extract.py}, \texttt{manifest.json})\\
+\texttt{parameters.json} & Table~I (scaled) & single source of hardware parameters\\\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Parameters and interface}
+Hardware parameters (\texttt{parameters.json}): $N_{rows}=4$ PE rows, $N_{mul}=16$ multipliers per row, $K_T=16$, $R_A=C_B=4$, $W=2$; data are signed 16-bit integers with 40-bit accumulators (integer arithmetic makes the check exact; the paper uses FP32). This is a $\sim$256$\times$ scaled-down version of the paper's $128\times128$ array. The cache word is scaled \emph{with} the multipliers: the paper's ratio $N_{mul}/W=128/16=8$ gives $W=2$ for $N_{mul}=16$ (an earlier value $W=16$ made the cache word as wide as the entire $N$-tile, see Section~\ref{sec:audit}).
+
+The top module takes dense row-major flattened operands \texttt{A\_flat}, \texttt{B\_flat} (element $(i,j)$ at bit offset $(i\cdot \text{MAXK}+j)\cdot 16$), a \texttt{mode} (0--3), the sizes $M,K,N$, and pulses \texttt{start}; it returns \texttt{C\_flat}, \texttt{done}, and counters (\texttt{cyc\_total}, \texttt{cnt\_macs}, \texttt{cnt\_engine\_cyc}, \texttt{cnt\_brows}, \texttt{cnt\_bnnz}). Each dataflow derives its own sparse view (bitmask for TrIP, fibre list for TrGT/TrGS) from the dense array combinationally, so no explicit CSR storage is modelled.
+
+\subsection{Scheduling}
+\texttt{trapezoid\_top} dispatches work greedily to idle units: a job is a group of up to $R_A$ rows of $A$ for Dense/TrIP (one per PE row), one row of $A$ per \emph{subrow} for TrGT (16 subrows), and one row of $A$ per PE row for TrGS. Total latency is the time until the last unit finishes, so load imbalance (uneven nnz per row) is included in the cycle counts.
+
+\subsection{Key code excerpts}
+\paragraph{MFIU slot assignment} (core of \texttt{mfiu.sv}; row-major in $(r,c)$, ascending $k$):
+\begin{lstlisting}
+for (r = 0; r < RA; r = r + 1)
+  for (c = 0; c < CB; c = c + 1)
+    if (c < b_active) begin
+      and_m = a_mask[r*K +: K] & b_mask[c*K +: K];   // pairwise AND
+      s = base;
+      for (k = 0; k < K; k = k + 1)                  // prefix-sum slot allocation
+        if (and_m[k]) begin
+          if (s < NMUL) begin
+            slot_v[s] = 1'b1; slot_r[s*RW +: RW] = r;
+            slot_c[s*CW +: CW] = c; slot_k[s*KW +: KW] = k;
+          end
+          s = s + 1;
+        end
+      base = s;
+    end
+\end{lstlisting}
+\paragraph{TrGS: next useful nonzero of $A$ (after the fix)} --- an $A$ nonzero whose $B$-row tile is empty is skipped for free:
+\begin{lstlisting}
+for (q = MAXK-1; q >= 0; q = q - 1) if (arem[q]) begin
+  rmask = '0;
+  for (nn_ = 0; nn_ < MAXN; nn_ = nn_ + 1)
+    rmask[nn_] = (nn_ < N) && (nn_ >= nt*NT) && (nn_ < (nt+1)*NT) && (`GETB(q, nn_) != 0);
+  if (rmask != 0) begin nk_valid = 1; nk = q; nmask = rmask; end
+end
+\end{lstlisting}
+\paragraph{TrGT: merge step with the partial fibre} (after the fix):
+\begin{lstlisting}
+// min head over the pass fibres AND the partial C fibre (prem)
+if (prem != 0) begin h = 0; while (!prem[h]) h = h + 1; if (h < nmin) nmin = h; any = 1; end
+...
+wire pass_last = !any || (((rem & ~clr) == 0) && ((prem & ~(MAXN'(1) << nmin)) == 0));
+// in S_RUN: when pass_last, the next pass's fibres are prefetched in the SAME cycle
+\end{lstlisting}
+
+\subsection{Verification}
+\begin{itemize}
+\item \textbf{Unit tests} (\texttt{tb\_dense}, \texttt{tb\_trip}, \texttt{tb\_trgt}, \texttt{tb\_trgs}): random matrices of several densities and ragged shapes, compared against an independent triple-loop reference (40-bit accumulate, \texttt{!==}). All four \textbf{PASS}.
+\item \textbf{System sweep} (\texttt{tb\_top}): 64 density pairs $\times$ 4 modes $+$ a ragged $13\times21\times19$ case $=$ \textbf{260 runs, all PASS}.
+\item \textbf{Real workloads}: every sampled tile of every workload ($624$ workloads, 2\,496 workload$\times$mode rows) is checked bit-exactly against the reference; \textbf{0 failures}.
+\item \textbf{Guards} (added): elaboration-time \texttt{\$fatal} for $K_T>N_{mul}$ (previously an infinite loop), $R_A>15$, $M_S<2$, $W>N_T$; a simulation-time assertion $n_{eff}\le N_{mul}$ in TrIP.
+\end{itemize}
+
+%=====================================================================
+\section{Audit against the paper: findings and fixes}\label{sec:audit}
+%=====================================================================
+\paragraph{Method.} Five independent read-only reviews (one per module family plus a results-versus-paper review) examined the code, ran experiments in scratch copies, and each reported ranked findings with evidence. Because the reviewers could not read the paper PDF, I extracted the paper's text separately (\texttt{pdftotext}) and verified the TrGS/TrGT/TrIP descriptions and headline claims by hand. Findings were then triaged: \emph{bug}, \emph{fidelity gap} (documented simplification that distorts trends), or \emph{improvement}.
+
+\subsection{Why the original results did not match the paper}
+\begin{enumerate}
+\item \textbf{TrGS was insensitive to the density of $B$} (critical). In the original sweep, TrGS cycles were 277 for $d_A=1$ at \emph{every} $d_B$ from 1.0 down to 0.03, although issued MACs fell by $30\times$. Two causes: (a) $W$ equalled the $N$-tile size ($W=N_T=16$), so any row tile---however dense---drained in exactly one cycle, making $W$ dead logic; (b) an $A$ nonzero whose $B$ row was empty in the tile still cost a full cycle. The paper's TrGS exploits $B$'s sparsity because with 128 multipliers and $W=16$ a row of $B$ with $128\,d_B$ nonzeros takes $\lceil128\,d_B/16\rceil$ cycles (Eq.~\ref{eq:trgs}). \textbf{Fix:} $W=2$ (same ratio $N_{mul}/W=8$) and zero-cost skipping of empty row tiles.
+\item \textbf{TrGT: free multi-pass partial sums and pipeline bubbles.} Each pass's output was added into the C buffer by random access in the same cycle (free), and every pass cost an un-overlapped detect cycle plus a setup cycle. In hardware (and in Gamma/Flexagon) the partial fibre must be re-merged. \textbf{Fix:} partial fibre re-enters the merge tree (admit $M_S-1$ new fibres from pass 2; its coordinates cost merge cycles); next-pass fibres prefetched in the last cycle of the current pass.
+\item \textbf{TrIP/Dense: per-subset control overhead and silent livelock.} A PICK state cost one un-overlapped cycle for every row subset and K-tile, all-zero row tiles cost a cycle each, and any configuration with $K_T>N_{mul}$ deadlocked silently (the pick selected no row, forever). \textbf{Fix:} PICK is overlapped with the last streaming cycle, empty rows/K-tiles are skipped combinationally, elaboration guards were added.
+\item \textbf{Configuration coupling.} \texttt{run\_all.py} hard-coded the array size and ran a testbench with its own constants, ignoring \texttt{parameters.json}. \textbf{Fix:} \texttt{parameters.json} is the single source of truth and is passed to the testbench with \texttt{-P} overrides.
+\end{enumerate}
+\subsection{Before / after (cycles, $M{=}16,K{=}32,N{=}32$, one random draw per point)}
+\begin{table}[!htb]\centering\small\input{tables/before_after.tex}
+\caption{Cycles before (``old'') and after (``new'') the fixes. TrGS now responds to $d_B$ (277 $\to$ 2069 at dense $B$, which is the paper's statement that TrGS is not for dense$\times$dense; and falls to 26--30 cycles in the HS$\times$HS corner). TrGT became slower at moderate sparsity because the partial-fibre re-merge is now charged (e.g.\ 277 $\to$ 357 at $d_A{=}d_B{=}1$) and faster in the HS corner thanks to the removed pass bubbles (13 $\to$ 11). Dense is 4 cycles faster from the overlapped PICK (ideal 256, Eq.~\ref{eq:dense}).}
+\end{table}
+\subsection{Remaining known limitations}\label{sec:limits}
+\begin{itemize}
+\item \textbf{No cache / HBM model in the RTL.} The paper's main argument for TrGT/TrGS is memory traffic and arithmetic intensity; compute-only cycles favour TrIP almost everywhere on our scaled array. I added a post-hoc \emph{compulsory-traffic roofline} (Section~\ref{sec:method_wl}), not a cycle-level memory model.
+\item \textbf{Scale.} $4\times16$ instead of $128\times128$; an $M\times K\times N=16\times32\times32$ tile; one random draw per density point (some non-monotone cells, e.g.\ TrIP at $d_A=0.2$, are sampling noise, not bugs).
+\item \textbf{Abstracted hardware.} Benes networks and the MRN are behavioural gathers/segmented sums (no pipeline latency); TrIP's MFIU prefix sum is a sequential loop (simulation-only, not synthesizable as written); arithmetic is integer, not FP32.
+\item \textbf{TrIP column-packing floor} $N/C_B$ (paper-real, see above) and \textbf{A-stationary row packing} by $\nnz(A)\le N_{mul}$ (a conservative reading of the paper).
+\item \textbf{No area/energy model}, so the paper's headline \emph{performance/area} numbers (Trapezoid $19.7\times$, $4.3\times$, $2.9\times$ better than TPU, SIGMA, Flexagon) cannot be reproduced; we compare \emph{cycles/speed-up on the same array}, and compare dataflow-selection trends only.
+\end{itemize}
+
+%=====================================================================
+\section{Results on synthetic density sweeps}
+%=====================================================================
+\subsection{Setup and metrics}
+For each of the $8\times8$ density pairs $d_A,d_B\in\{1,0.7,0.5,0.3,0.2,0.1,0.05,0.03\}$ and each dataflow, a random integer matrix pair is generated, simulated, and checked. Metrics: cycles; speed-up vs.\ Dense IP, $S=T_{dense}/T_{mode}$; \emph{multiplier utilisation}
+\begin{equation}
+U=\frac{\text{effMACs}}{T\cdot N_{rows}\cdot N_{mul}}\qquad(N_{rows}N_{mul}=64),
+\end{equation}
+where effMACs counts only nonzero$\times$nonzero products (so Dense IP is charged for its zero multiplications).
+
+\subsection{Speed-up and dataflow choice}
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3.2pt}
+\begin{subtable}{0.48\linewidth}\centering\input{tables/spd_TRIP.tex}\caption{TrIP}\end{subtable}\hfill
+\begin{subtable}{0.48\linewidth}\centering\input{tables/spd_TRGT.tex}\caption{TrGT}\end{subtable}\\[6pt]
+\begin{subtable}{0.48\linewidth}\centering\input{tables/spd_TRGS.tex}\caption{TrGS}\end{subtable}\hfill
+\begin{subtable}{0.48\linewidth}\centering\input{tables/best.tex}\caption{Fastest dataflow (D = Dense IP)}\end{subtable}
+\caption{Speed-up over Dense IP (rows: $d_A$, columns: $d_B$) and the winning dataflow per density pair.}\label{tab:sweep}
+\end{table}
+\textbf{Observations (and comparison with the paper).}
+\begin{itemize}
+\item \textbf{Dense IP is the right choice only for D$\times$D}, and even there TrIP matches it in our model because there is no area penalty; the paper reports Trapezoid is $2.0\times$ worse than TPU in performance/area on D$\times$D only because of the area of the sparsity hardware, not throughput (``same peak throughput as TPU''). Our result (both $\approx$ equal cycles) is consistent with that.
+\item \textbf{TrIP dominates MS$\times$D and MS$\times$MS} (up to $\approx13\times$ speed-up at $d_A\le0.2$), agreeing with the paper's classification and with its statement that the MFIU gives a theoretical $4\times$ utilisation gain on MS$\times$MS.
+\item \textbf{TrGT takes over in the HS$\times$HS corner} ($d_A,d_B\le0.05$), as in the paper (TrGT is for HS$\times$HS); TrIP's $N/C_B$ floor ($\sim$21 cycles here) is what TrGT beats.
+\item \textbf{TrGS responds monotonically to $d_B$ after the fix} and is best among the Gustavson variants for dense-ish $B$ with very sparse $A$; it never wins on compute cycles alone in this scaled model---the paper's TrGS advantage (2.4$\times$ and 2.5$\times$ over Flexagon on HS$\times$D / HS$\times$MS) arises from memory behaviour that is outside this RTL model (Section~\ref{sec:limits}).
+\item \textbf{Utilisation} (Fig.~\ref{fig:util}): TrIP reaches $98\%$ at $d_A{=}d_B{=}1$, $68\%$ at $0.5$, $35\%$ at $0.2$ and drops to $8\%$ at $0.1$ (the column-packing floor); TrGT peaks at $72\%$ dense and decays to $\sim$7--10\% at $d\le0.2$ (merge-limited, 1 element/cycle/subrow); TrGS is $4$--$12\%$.
+\end{itemize}
+\begin{figure}[!htb]\centering\includegraphics[width=\linewidth]{fig_perf_by_dataflow.png}
+\caption{Performance of each dataflow, normalised to the best dataflow per workload class (compare with paper Figs.~19, 22, 25). Dense IP only competes at D$\times$D; TrIP leads MS$\times$D, MS$\times$MS and HS$\times$D; TrGT leads HS$\times$MS and HS$\times$HS corners.}\label{fig:perfbyflow}\end{figure}
+\begin{figure}[!htb]\centering
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{fig_3d_cycles_surface.png}\caption{3-D cycle surfaces}\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{fig_3d_best_dataflow.png}\caption{Winner per $(d_A,d_B)$}\end{subfigure}\\[4pt]
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{fig_heatmaps.png}\caption{Heat-maps}\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{fig_utilization.png}\caption{Multiplier utilisation}\label{fig:util}\end{subfigure}
+\caption{Synthetic sweep (\texttt{results/latest}).}
+\end{figure}
+
+%=====================================================================
+\section{Real-model workloads}
+%=====================================================================
+\subsection{Models and data}\label{sec:method_wl}
+\begin{itemize}
+\item \textbf{Models (real weights):} Qwen2.5-0.5B, Gemma-3-270m (the \texttt{google/} original is gated, so the ungated \texttt{unsloth/gemma-3-270m} mirror was used), TinyLlama-1.1B~v1.1. Input text: 1\,024 tokens of WikiText-2 (test).
+\item \textbf{Extraction} (\texttt{workloads/extract.py}): per model, first/middle/last block for linear layers and two layers/two heads for attention, producing $624$ workloads as int16-stored int8-range symmetric-quantised operands $A\in\mathbb{Z}^{M\times K}$, $B\in\mathbb{Z}^{K\times N}$ (tiles $\le256\times256$; the manifest records the full layer shape).
+\end{itemize}
+\begin{center}\small
+\begin{tabular}{lrp{9cm}}\toprule
+Group & \# & Operands\\\midrule
+\texttt{weights} & 378 & $A$ = $256{\times}256$ tile of $W_{q,k,v,o,gate,up,down}$ (dense, unstructured magnitude-pruned 50/70/90/95\%, and 2:4 structured); $B$ = real dense input activations\\
+\texttt{activations} & 36 & $A$ = dense $W_{down}$, $B$ = post-SwiGLU/GeLU activations, natural or magnitude-thresholded to 50/70/90\% zeros (TEAL/CATS-style)\\
+\texttt{dual} & 18 & pruned $W$ (50/90\%) $\times$ thresholded activations (both sparse)\\
+\texttt{attention} & 192 & $QK^\top$ (24) and $PV$ (168), seq.\ len.\ 1\,024, 256 query rows $\times$ two 256-key blocks (diagonal causal and off-diagonal), real post-RoPE $Q,K$; $P$ = real softmax or DSA-style top-$k$\\\bottomrule
+\end{tabular}
+\end{center}
+Quantisation: $x_q=\operatorname{clip}\!\big(\operatorname{round}(x/s)\big)$ with $s=\max|x|/127$ (99.99-percentile clipping for activations); pruning thresholds are layer-global.
+
+\subsection{DeepSeek Sparse Attention (DSA) --- what is real and what is emulated}
+DeepSeek-V3.2-Exp's DSA selects, for each query $t$, a subset $\mathcal{S}_t$ of $k$ keys (paper: $k=2048$ out of up to 128K context, i.e.\ $\le1.6\%$) using a cheap \emph{lightning indexer}:
+\begin{equation}
+I_{t,s}=\sum_{j=1}^{H_I} w_{t,j}\ \operatorname{ReLU}\!\big(q^{I}_{t,j}\cdot k^{I}_{s}\big),\qquad \mathcal{S}_t=\operatorname{TopK}_s\,I_{t,s},
+\end{equation}
+and then computes ordinary attention only over $\mathcal{S}_t$:
+\begin{equation}
+o_t=\sum_{s\in\mathcal{S}_t}\operatorname{softmax}_{s\in\mathcal{S}_t}\!\Big(\tfrac{q_t\cdot k_s}{\sqrt{d}}\Big)\,v_s .
+\end{equation}
+In matrix form, with a binary mask $\Pi\in\{0,1\}^{L\times L}$ ($\Pi_{ts}=\mathbb{1}[s\in\mathcal{S}_t]$), the second matmul is $O=(P\odot\Pi)\,V$ where \emph{$P\odot\Pi$ is sparse with density $k/L$ per row}. This is exactly a sparse$\times$dense ($d_A=k/L$, $d_B\approx1$) matmul---MS$\times$D at moderate context and HS$\times$D at DeepSeek's long contexts---i.e.\ squarely in Trapezoid's design space.
+
+\noindent\textbf{Honest scope.} The 685B DSA checkpoint and its trained indexer weights were not run (the only public DSA-architecture checkpoints on the hub are tiny random-initialised test models). Therefore:
+\begin{itemize}
+\item \texttt{idx\_*}: an \emph{emulated} untrained indexer with the DSA functional form ($H_I=4$ ReLU-score heads from real post-RoPE $q$ slices, one shared real $k$ slice, $w=1/4$), top-$k$ with $k/L\in\{12.5,6.25,3.125\}\%$;
+\item \texttt{oracle\_*}: top-$k$ of the \emph{true} attention scores (upper bound on selection quality); softmax is renormalised over the selected keys in both cases;
+\item $L=1024$ (not 128K), so densities are fractions of the 1\,024-token context; early rows with fewer than $k$ keys attend to all of them.
+\end{itemize}
+The results therefore characterise \emph{the sparsity structure DSA produces} on real Q/K/V of small models, not DeepSeek-V3.2's actual attention maps.
+
+\subsection{How workloads are run through the RTL}
+(\texttt{run\_workloads.py}) $A$ and $B$ are cut into $16\times32\times32$ tiles (the RTL's tile); a seeded sample of up to 2 tiles per workload is simulated on \emph{all four} dataflows with bit-exact checking; the measured cycles are scaled by $\text{(\#tiles in workload)}/\text{(\#sampled)}$. To approximate the memory-bound regime I add a compulsory-traffic roofline on the whole workload:
+\begin{equation}
+T^{roof}_{mode}=\max\!\Big(T^{compute}_{mode},\ \frac{\text{words}_{mode}}{BW}\Big),\qquad BW=\frac{2\text{ TB/s}}{4\text{ B}\cdot1\text{ GHz}}\cdot\frac{64}{16384}\approx 2\ \text{words/cycle},
+\end{equation}
+where the paper's bandwidth-to-MAC ratio is scaled to our 64 MACs, and
+\begin{align*}
+\text{words}_{Dense}&=MK+KN+MN,\\
+\text{words}_{TrIP}&=\nnz_A+\tfrac{MK}{16}+\nnz_B+\tfrac{KN}{16}+\nnz_C+\tfrac{MN}{16}\ \text{(values+bitmasks)},\\
+\text{words}_{TrGT/TrGS}&=1.5\,\nnz_A+M+1.5\,\nnz_{B,\text{touched}}+n_{\text{touched}}+1.5\,\nnz_C+M\\
+&\quad\text{(CSR: value + 0.5-word coordinate per nonzero, 1 pointer per fibre)}.
+\end{align*}
+\textbf{All speed-ups reported below include this roofline} (``Trapezoid'' = best of the four modes per workload, as the paper does for multi-dataflow designs). It matters: in 548 of 2\,496 workload$\times$mode runs (22\%) the memory term exceeds the compute term, concentrated in the sparse modes on very sparse operands (Table~\ref{tab:roof}). The roofline is an \emph{estimate}: compulsory traffic only, perfect on-chip reuse inside a workload, a single scalar bandwidth.
+
+\subsection{Results}
+\begin{table}[!htb]\centering\small\input{tables/wl_roof.tex}
+\caption{Effect of the memory roofline on the best-of-four speed-up over Dense IP. Sparse attention $P\times V$ is the most memory-bound (57\% of sparse-mode runs): with compute only it would reach $7.8\times$, but only $3.4\times$ survives once operand traffic at 2 words/cycle is charged---the memory-bound behaviour the paper describes for sparse workloads, and the regime where TrGT/TrGS's lower-traffic formats matter.}\label{tab:roof}\end{table}
+\begin{table}[!htb]\centering\small\input{tables/wl_kind.tex}
+\caption{Geometric-mean speed-up over Dense IP (same array) by workload type. $n$ = workloads, gm $d_A$/$d_B$ = geometric-mean densities of the operands.}\label{tab:kind}\end{table}
+\begin{figure}[!htb]\centering
+\begin{subfigure}{0.58\linewidth}\includegraphics[width=\linewidth]{fig_wl_speedup_by_kind.png}\caption{Speed-up by workload type}\end{subfigure}\hfill
+\begin{subfigure}{0.40\linewidth}\includegraphics[width=\linewidth]{fig_wl_best_dataflow.png}\caption{Winning dataflow}\end{subfigure}
+\caption{All 624 real workloads. TrIP wins 596; TrGT wins 28, all in DSA-attention $PV$ ($d_A\le12.5\%$); TrGS never wins on compute cycles.}\label{fig:wlkind}\end{figure}
+\begin{figure}[!htb]\centering\includegraphics[width=0.62\linewidth]{fig_wl_speedup_vs_density.png}
+\caption{Per-workload speed-up versus combined density $d_Ad_B$ (log--log). Speed-up grows as $d_Ad_B$ falls until TrIP's packing floor; TrGT overtakes at the lowest densities.}\end{figure}
+
+\paragraph{Pruned weights and thresholded activations.}
+\begin{table}[!htb]\centering\small
+\input{tables/wl_weightvar.tex}\\[4pt]
+\input{tables/wl_actvar.tex}
+\caption{Speed-up over Dense IP by sparsity variant (top: weights, dense / $n{:}m$ 2:4 / unstructured 50, 70, 90, 95\%; bottom: activation thresholds). TrIP is the winner in every row.}\end{table}
+Speed-up rises steadily with pruning: unpruned weights give only $1.16\times$ (activations are $\sim$86\% dense, so TrIP gains little), $50\%$ pruning $1.6\times$, $90\%$ $3.9\times$ and $95\%$ $4.2\times$. 2:4 structured sparsity ($d_A=0.5$) gives $2.2\times$---better than 50\% unstructured ($1.6\times$)---because the fixed per-group nonzero count makes the rows balanced, which the greedy row-subset packing exploits. Thresholding activations to 90\% zeros gives $3.9\times$. Workloads with \emph{both} operands sparse (weights 50/90\% $\times$ activations) average $4.8\times$, exactly the MS$\times$MS regime where the paper says Trapezoid ``particularly shines''.
+
+\paragraph{Per model.}
+\begin{table}[!htb]\centering\small\input{tables/wl_model.tex}
+\caption{Speed-up by model (all workload types pooled).}\end{table}
+The three models behave similarly (TrIP $2.4$--$2.6\times$ overall); Qwen and TinyLlama have the most DSA-attention cases where TrGT wins (10 and 17 respectively) because their attention maps are the sparsest after top-$k$.
+
+\paragraph{DeepSeek-style sparse attention.}
+\begin{table}[!htb]\centering\small\input{tables/wl_dsa.tex}
+\caption{$P\times V$ speed-up over Dense IP versus top-$k$ density (idx = emulated indexer, oracle = true top-$k$). Mask density $\approx$ attention matrix density $d_A$.}\label{tab:dsa}\end{table}
+\begin{figure}[!htb]\centering\includegraphics[width=\linewidth]{fig_wl_dsa_attention.png}
+\caption{DSA-pattern attention $P\times V$ on Trapezoid. Dense causal attention is already $\sim1.35\times$ faster with TrIP (causal mask $\Rightarrow$ $d_A\approx0.68$); selecting 12.5\% $\to$ 3.1\% of keys raises the best-dataflow speed-up to $4.5\times\to5.3\times$ (emulated indexer) or $2.7\times\to3.7\times$ (oracle). For the emulated-indexer masks TrGT's geometric-mean speed-up exceeds TrIP's at all three densities (e.g.\ $4.55\times$ vs $4.03\times$ at 3.1\%), while for oracle masks TrIP stays ahead.}\end{figure}
+Two effects are visible. (1) The emulated indexer yields \emph{sparser} masks than oracle top-$k$ ($d_A=0.04$ vs $0.15$ at nominal 12.5\%, I did not isolate the cause; plausibly the untrained ReLU indexer scores are concentrated on few keys per row and the causal diagonal block truncates early rows), hence higher speed-up; the comparison is at equal \emph{nominal} $k$, not equal accuracy, so the oracle curve is the more conservative estimate. (2) As density falls, TrGT gains on TrIP (the MS$\to$HS transition of the paper; with the roofline the lower-traffic CSR format also helps it): at DeepSeek's real $k=2048$ over 128K tokens ($1.6\%$) we are firmly in the HS$\times$D regime, where the paper's TrGS (and its memory behaviour) would be the intended engine; our compute-only model shows the \emph{trend} but not TrGS's memory advantage. $QK^\top$ is dense inputs (the sparse mask applies to the \emph{output}), so only $1.2\times$ is available there with this model; skipping masked outputs (SDDMM) is not part of Trapezoid's four dataflows.
+
+\subsection{Visualising operand flow}
+For each showcase workload \texttt{plot\_workloads.py} draws (left) the nonzero map of $A$ (weights/probabilities, stationary in PE rows), (middle) the nonzero map of $B$ (streamed), and (right) the estimated cycles per dataflow. The maps show \emph{why} a dataflow wins: unstructured pruned weights give uniformly scattered $A$ (TrIP packs rows, many zero columns of $B$ are intersected away), while DSA masks give narrow bands of selected keys per query (few nonzeros per row of $P$, so Gustavson dataflows read very few rows of $V$).
+\begin{figure}[!htb]\centering
+\begin{subfigure}{\linewidth}\includegraphics[width=\linewidth]{fig_wl_flow_w_tinyllama_L0_v_proj_u95.png}\caption{TinyLlama layer-0 $v$-proj, 95\% pruned: $d_A=0.05$, $d_B=0.26$. TrIP $6.6\times$.}\end{subfigure}\\[4pt]
+\begin{subfigure}{\linewidth}\includegraphics[width=\linewidth]{fig_wl_flow_a_tinyllama_L21_down_proj_t90.png}\caption{TinyLlama layer-21 $down$-proj, activations thresholded to 90\% zeros.}\end{subfigure}\\[4pt]
+\begin{subfigure}{\linewidth}\includegraphics[width=\linewidth]{fig_wl_flow_pv_qwen_L6_h7_offdiag_idx_3.125.png}\caption{Qwen2.5 layer 6 head 7, $P\times V$, emulated DSA top-3.1\%.}\end{subfigure}
+\caption{Sparsity-structure and cycle comparison for three real workloads.}\end{figure}
+\begin{figure}[!htb]\centering
+\begin{subfigure}{\linewidth}\includegraphics[width=\linewidth]{fig_wl_flow_ds_qwen_L23_down_proj_w90a90.png}\caption{Qwen2.5 layer 23: 90\%-pruned weights $\times$ 90\%-thresholded activations.}\end{subfigure}\\[4pt]
+\begin{subfigure}{\linewidth}\includegraphics[width=\linewidth]{fig_wl_flow_pv_qwen_L6_h0_offdiag_dense_causal.png}\caption{Qwen2.5 layer 6 head 0, $P\times V$, dense causal attention.}\end{subfigure}
+\caption{More real-workload flow plots; every \texttt{fig\_wl\_flow\_*.png} is in \texttt{results/workloads/latest/}.}\end{figure}
+\noindent\textit{Scope note:} these figures show operand sparsity structure and per-dataflow cost; a cycle-by-cycle animation of values moving through the PE row (the paper's Figs.~7, 10, 15, 17 as a trace) is not generated---the paper walk-throughs in Section~3 serve that purpose, and the RTL could be extended to dump a per-cycle slot-occupancy trace as future work.
+
+%=====================================================================
+\section{Discussion}
+%=====================================================================
+\paragraph{What reproduces and what does not.}
+\begin{center}\small
+\begin{tabular}{p{5.7cm}p{3.4cm}p{5.3cm}}\toprule
+Paper claim & Reproduced? & Evidence / reason\\\midrule
+Dataflow choice follows sparsity: IP/TrIP for D--MS, TrGT for HS$\times$HS & \textbf{Yes} (qualitatively) & Table~\ref{tab:sweep} winner map; TrGT wins at $d_A,d_B\le0.05$ and in DSA attention at $\le12.5\%$\\
+TrIP exploits dual-sided sparsity (up to $4\times$ utilisation gain on MS$\times$MS) & \textbf{Yes} & TrIP utilisation $98\%\to35\%$; speed-up up to $\approx13\times$ in sweep; $4.8\times$ on real MS$\times$MS workloads\\
+TrGS efficient for HS$\times$MS/D; not for MS$\times$MS & \textbf{Partly} & Cycle model now monotone in $d_B$ and poor for dense $B$ (2069 cycles at $d_A{=}d_B{=}1$), but TrGS never beats TrIP/TrGT on \emph{compute} cycles; its paper advantage is memory-system level (Fig.~21)\\
+Trapezoid same peak throughput as TPU on D$\times$D & \textbf{Yes} & Dense $\approx$ TrIP cycles at $d=1$\\
+$19.7\times/4.3\times/2.9\times$ perf/area over TPU/SIGMA/Flexagon & \textbf{Not testable} & needs area/energy models and the baseline accelerators; we only have same-array cycle speed-ups\\
+TrGT worse than Flexagon in absolute HS$\times$HS compute; memory dominates & \textbf{Not modelled} & no cache/HBM model\\\bottomrule
+\end{tabular}
+\end{center}
+\paragraph{Why TrIP wins so often here.} In the synthetic sweep ($4\times16$ multipliers, $16\times32\times32$ tiles, no memory hierarchy) the problem is purely compute-bound and TrIP's 16-intersection MFIU keeps multipliers busy at moderate densities. On the real workloads the roofline already changes the picture for sparse attention (Table~\ref{tab:roof}), and the paper's HS workloads (graphs with millions of rows, 2\,TB/s HBM) are far more bandwidth-bound, where Gustavson dataflows' lower traffic decides; a proper cache/HBM model would likely favour TrGT/TrGS more than we show. Real LLM operands at the sizes available here are MS, not HS, so TrIP is the correct winner for them even in the paper's own taxonomy.
+\paragraph{Threats to validity.} (i) Sampled tiles (2 per workload) scaled up; (ii) quantisation to int8; (iii) cropped $256\times256$ tiles of larger layers; (iv) DSA emulation with an untrained indexer; (v) no area/energy; (vi) single random draw in the synthetic sweep; (vii) 16-bit integer arithmetic rather than FP32. None of these changes the \emph{direction} of the conclusions but they bound the absolute numbers.
+
+%=====================================================================
+\section{Reproducing everything}\label{sec:repro}
+%=====================================================================
+Repository: \repo\\ (all material is in \texttt{Trapezoid/}).
+\begin{lstlisting}[language=bash,numbers=none]
+brew install icarus-verilog poppler        # (Linux: apt install iverilog)
+cd Trapezoid
+python3 run_all.py              # unit tests + 260-run sweep + plots
+python3 -m venv workloads/.venv
+workloads/.venv/bin/pip install torch transformers numpy pandas pyarrow \
+    sentencepiece protobuf huggingface_hub
+workloads/.venv/bin/python workloads/extract.py   # 624 workloads
+python3 run_workloads.py --tiles 2 --jobs 10      # RTL on all workloads
+python3 plot_workloads.py                         # figures + summary
+cd report; pdflatex report.tex; pdflatex report.tex   # this report
+\end{lstlisting}
+Key outputs: \path{results/latest/sweep.csv}, \path{results/latest/summary.md}, \path{results/latest/fig_*.png}; \path{results/workloads/latest/workloads.csv}, \path{results/workloads/latest/tiles.csv}, \path{results/workloads/latest/fig_wl_*.png}.
+
+%=====================================================================
+\section{Summary against the original goals}\label{sec:summary}
+%=====================================================================
+\begin{center}\small
+\begin{tabular}{p{5.2cm}p{9.2cm}}\toprule
+Goal & Where / outcome\\\midrule
+Trapezoid RTL, tested & Sections~3--4; 4 unit tests + 260-run sweep pass; compiler (Icarus Verilog) installed and used\\
+Fix where results disagree with the paper, and why & Section~5: TrGS insensitive to $B$ (W=NT), TrGT free partial sums and bubbles, TrIP control overhead/livelock, config coupling; before/after table\\
+Improvements and bonus & Guards and assertions, single config source, overlapped PICK, partial-fibre re-merge, compulsory-traffic roofline, real-workload pipeline (624 workloads), DSA emulation, report\\
+Real models (Qwen, Gemma, DeepSeek-style sparse attention) & Section~7: Qwen2.5-0.5B, Gemma-3-270m, TinyLlama-1.1B; DSA emulated (limits stated)\\
+Visualisation of operand flow and performance & Figures in Sections~6--7 (paper walk-through figures, sparsity maps, cycles per dataflow, speed-up curves)\\\bottomrule
+\end{tabular}
+\end{center}
+
+\newpage
+\begin{thebibliography}{9}
+\bibitem{trapezoid} Y.~Yang, J.~S.~Emer, D.~Sanchez, ``Trapezoid: A Versatile Accelerator for Dense and Sparse Matrix Multiplications,'' ISCA 2024 (all ``paper Fig.'' images are reproduced from this work for study purposes; copy in \texttt{Trapezoid/Trapezoid\_A\_Versatile\_...pdf}).
+\bibitem{sigma} E.~Qin et al., ``SIGMA: A Sparse and Irregular GEMM Accelerator with Flexible Interconnects for DNN Training,'' HPCA 2020.
+\bibitem{flexagon} F.~Muñoz-Martínez et al., ``Flexagon: A Multi-Dataflow Sparse-Sparse Matrix Multiplication Accelerator for Efficient DNN Processing,'' ASPLOS 2023.
+\bibitem{gamma} G.~Zhang et al., ``Gamma: Leveraging Gustavson's Algorithm to Accelerate Sparse Matrix Multiplication,'' ASPLOS 2021.
+\bibitem{dsa} DeepSeek-AI, ``DeepSeek-V3.2-Exp: Boosting Long-Context Efficiency with DeepSeek Sparse Attention,'' 2025 (copy: \texttt{DeepSeek Sparse Attention.pdf} in the repository root).
+\bibitem{repo} Project repository: \repo.
+\end{thebibliography}
+\end{document}

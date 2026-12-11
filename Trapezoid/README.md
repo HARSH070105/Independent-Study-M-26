@@ -69,3 +69,11 @@ make                               # run all unit tests + sweep
 ```
 
 
+
+## Changes in the audit/fix round (Dec 2026)
+- **TrGS**: A nonzeros whose B-row tile is empty now cost 0 cycles; default `W=2` (paper ratio NMUL/W=8) so B sparsity shows up in cycles (previously flat vs dB because W==NT).
+- **TrGT**: no bubble between passes (next pass prefetched); from pass 2 on the partial C fiber re-enters the merge tree (MS-1 new fibers/pass, its coordinates cost merge cycles).
+- **TrIP/Dense**: row-subset PICK overlapped with the last STREAM cycle; all-zero tile rows / K tiles skipped for free; elaboration guards (`KT<=NMUL`, `RA<=15`, `MS>=2`, `W<=NT`) replace silent livelocks; `n_eff<=NMUL` assertion.
+- `run_all.py` reads `parameters.json` (single source of truth) and passes `-P` overrides to `tb_top`.
+- **Real-model flow**: `workloads/` (Qwen2.5, Gemma-3-270m, TinyLlama weights/activations, emulated DeepSeek Sparse Attention), `run_workloads.py` (tiles -> RTL, checked vs reference, + compulsory-traffic roofline at 2 words/cycle), `plot_workloads.py`. See `workloads/README.md` for real-vs-emulated caveats.
+- Known remaining simplifications: no cache/HBM model in RTL, single random draw per sweep point (some non-monotone cells are noise), TrIP keeps the CB=4 column-packing floor (paper-real).

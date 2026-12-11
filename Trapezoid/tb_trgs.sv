@@ -1,7 +1,7 @@
 // Unit test: trgs_row (TrGS Spatial Gustavson PE row) against a reference matmul.
 `timescale 1ns/1ps
 module tb_trgs;
-    localparam MAXM=32, MAXK=32, MAXN=32, DW=16, ACC=40, W=16, NT=16;
+    localparam MAXM=32, MAXK=32, MAXN=32, DW=16, ACC=40, W=2, NT=16;
     reg clk = 0, rst = 1, start = 0;
     reg [15:0] K = 32, N = 32, m = 0;
     reg [MAXM*MAXK*DW-1:0] A_flat;

@@ -29,18 +29,23 @@ module trgs_row #(
     reg [MAXK-1:0] arem;                        // A nonzeros not yet scheduled
     reg [15:0]     cur_k, nt;
     reg [MAXK-1:0] anz;                         // A nonzero mask (reloaded per N tile)
+    initial if (W > NT) $fatal(1, "trgs_row: W (%0d) must be <= NT (%0d)", W, NT);
     reg [MAXN-1:0] brem;                        // remaining nonzeros of the current B row
     reg signed [ACC-1:0] cbuf [0:MAXN-1];
 
-    // ---- next A nonzero and its B-row mask ----
-    integer q, nn_, kq;
-    reg nk_valid; reg [15:0] nk; reg [MAXN-1:0] nmask;
+    // ---- next A nonzero *whose B-row tile is non-empty*, and that row's mask ----
+    // An A nonzero whose B row has no nonzeros in the current N tile costs nothing (the cache
+    // returns no words); this is what lets TrGS gain from B sparsity (paper III-D).
+    integer q, nn_;
+    reg nk_valid; reg [15:0] nk; reg [MAXN-1:0] nmask, rmask;
     always @* begin
         nk_valid = 0; nk = 0; nmask = '0;
-        for (q = MAXK-1; q >= 0; q = q - 1) if (arem[q]) begin nk_valid = 1; nk = q; end
-        if (nk_valid)
+        for (q = MAXK-1; q >= 0; q = q - 1) if (arem[q]) begin
+            rmask = '0;
             for (nn_ = 0; nn_ < MAXN; nn_ = nn_ + 1)
-                nmask[nn_] = (nn_ < N) && (nn_ >= nt*NT) && (nn_ < (nt+1)*NT) && (`GETB(nk, nn_) != 0);
+                rmask[nn_] = (nn_ < N) && (nn_ >= nt*NT) && (nn_ < (nt+1)*NT) && (`GETB(q, nn_) != 0);
+            if (rmask != 0) begin nk_valid = 1; nk = q; nmask = rmask; end
+        end
     end
 
     // ---- this cycle's chunk: lowest W set bits of brem ----
@@ -73,8 +78,10 @@ module trgs_row #(
                 nt <= 0; busy <= 1; state <= S_LOAD;
             end
             S_LOAD: begin
-                if (!nk_valid) state <= S_DONE;   // (A row empty)
-                else begin
+                if (!nk_valid) begin              // no work in this N tile
+                    if ((nt + 1) * NT < N) begin nt <= nt + 1; arem <= anz; end
+                    else state <= S_DONE;
+                end else begin
                     cur_k <= nk; brem <= nmask; arem[nk] <= 1'b0;
                     cnt_brows <= cnt_brows + 1; state <= S_RUN;
                 end

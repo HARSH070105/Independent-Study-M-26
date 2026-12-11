@@ -23,7 +23,11 @@ module trip_row #(
     output reg  [31:0] cnt_stream_cycles,            // cycles spent streaming B
     output reg  [31:0] cnt_eff_macs                  // effectual multiplications issued
 );
-    localparam RW = $clog2(RA), CW = $clog2(CB), KW = $clog2(KT);
+    localparam RW = (RA > 1) ? $clog2(RA) : 1, CW = (CB > 1) ? $clog2(CB) : 1, KW = (KT > 1) ? $clog2(KT) : 1;
+    initial begin
+        if (KT > NMUL) $fatal(1, "trip_row: KT (%0d) must be <= NMUL (%0d) or a full K-tile row never fits (livelock)", KT, NMUL);
+        if (RA > 15)  $fatal(1, "trip_row: RA must be <= 15 (m_rows is 4 bits)");
+    end
     localparam S_IDLE = 0, S_PICK = 1, S_STREAM = 2, S_DONE = 3;
 
     reg [1:0]  state;
@@ -93,15 +97,48 @@ module trip_row #(
             end
     end
 
-    // ---- picking the next row subset that fits in the multipliers ----
-    reg [RA-1:0] pick; integer pcum, pcnt, rp;
-    always @* begin
-        pick = '0; pcum = 0; pcnt = 0;
-        for (rp = 0; rp < RA; rp = rp + 1)
-            if (rows_rem[rp] && !(dense_mode && pcnt > 0) &&
-                (pcum + pop(a_mask_all[rp*KT +: KT])) <= NMUL) begin
-                pick[rp] = 1'b1; pcum = pcum + pop(a_mask_all[rp*KT +: KT]); pcnt = pcnt + 1;
+    // ---- row-subset selection, evaluated for any (row set, K tile) so the next subset can be chosen
+    // in the same cycle the previous one finishes (PICK overlapped with the last STREAM cycle) ----
+    // Rows whose A tile row is all-zero are dropped for free; rows are packed greedily so that the
+    // A nonzeros of the subset fit in NMUL multipliers (A-stationary packing). Dense: one row at a time.
+    function automatic [RA-1:0] nzrows(input integer kti);
+        integer r_, k_; reg any_;
+        begin
+            nzrows = '0;
+            for (r_ = 0; r_ < RA; r_ = r_ + 1) begin
+                any_ = dense_mode;
+                for (k_ = 0; k_ < KT; k_ = k_ + 1)
+                    if ((kti*KT + k_) < K && `GETA(m_base + r_, kti*KT + k_) != 0) any_ = 1;
+                if (r_ < m_rows && (any_ || ((kti*KT) < K && dense_mode))) nzrows[r_] = 1'b1;
             end
+        end
+    endfunction
+    function automatic [RA-1:0] pickfn(input [RA-1:0] remr, input integer kti);
+        integer r_, k_, cum_, pc_, nzc_;
+        begin
+            pickfn = '0; cum_ = 0; pc_ = 0;
+            for (r_ = 0; r_ < RA; r_ = r_ + 1)
+                if (remr[r_] && !(dense_mode && pc_ > 0)) begin
+                    nzc_ = 0;
+                    for (k_ = 0; k_ < KT; k_ = k_ + 1)
+                        if ((kti*KT + k_) < K && (dense_mode || `GETA(m_base + r_, kti*KT + k_) != 0)) nzc_ = nzc_ + 1;
+                    if (cum_ + nzc_ <= NMUL) begin pickfn[r_] = 1'b1; cum_ = cum_ + nzc_; pc_ = pc_ + 1; end
+                end
+        end
+    endfunction
+
+    // next (K tile, remaining rows, subset) after finishing `sub` of the current tile
+    reg [15:0] nx_kt; reg [RA-1:0] nx_rows, nx_pick; reg nx_valid, nx_done;
+    reg [RA-1:0] all_rows; integer t_;
+    always @* begin
+        all_rows = (1 << m_rows) - 1;
+        nx_kt = kt; nx_rows = rows_rem & ~sub; nx_valid = 0; nx_done = 0; nx_pick = '0;
+        for (t_ = 0; t_ < 64; t_ = t_ + 1) if (!nx_valid && !nx_done) begin
+            if ((nx_rows & nzrows(nx_kt)) != 0) begin
+                nx_pick = pickfn(nx_rows & nzrows(nx_kt), nx_kt); nx_valid = 1;
+            end else if (nx_kt + 1 >= nkt) nx_done = 1;
+            else begin nx_kt = nx_kt + 1; nx_rows = all_rows; end
+        end
     end
 
     integer i, j;
@@ -113,6 +150,8 @@ module trip_row #(
 
     integer ii, jj, rr, cc;
     wire last_n = (n + cb) >= N;
+    // simulation-time check: MFIU must never be asked for more than NMUL effectual MACs
+    always @(posedge clk) if (state == S_STREAM && !dense_mode && n_eff > NMUL) $fatal(1, "trip_row: n_eff %0d > NMUL", n_eff);
     always @(posedge clk) begin
         if (rst) begin
             state <= S_IDLE; busy <= 0; done <= 0; kt <= 0; n <= 0; sub <= 0; rows_rem <= 0;
@@ -122,20 +161,14 @@ module trip_row #(
             case (state)
             S_IDLE: if (start) begin
                 for (ii = 0; ii < RA; ii = ii + 1) for (jj = 0; jj < MAXN; jj = jj + 1) cbuf[ii][jj] <= 0;
-                nkt <= (K + KT - 1) / KT; kt <= 0; n <= 0;
+                nkt <= (K + KT - 1) / KT; kt <= 0; n <= 0; sub <= 0;
                 rows_rem <= (1 << m_rows) - 1;
                 busy <= 1; state <= S_PICK;
             end
-            S_PICK: begin
-                sub <= pick; n <= 0;
-                // skip subsets with no effectual A elements (all-zero tile rows)
-                if (pcum == 0 && !dense_mode) begin
-                    rows_rem <= rows_rem & ~pick;
-                    if ((rows_rem & ~pick) == 0) begin
-                        if (kt + 1 >= nkt) state <= S_DONE;
-                        else begin kt <= kt + 1; rows_rem <= (1 << m_rows) - 1; end
-                    end
-                end else state <= S_STREAM;
+            S_PICK: begin                        // only at job start (afterwards PICK is overlapped)
+                if (nx_valid) begin
+                    kt <= nx_kt; rows_rem <= nx_rows; sub <= nx_pick; n <= 0; state <= S_STREAM;
+                end else state <= S_DONE;
             end
             S_STREAM: begin
                 cnt_stream_cycles <= cnt_stream_cycles + 1;
@@ -145,11 +178,9 @@ module trip_row #(
                         if (sub[rr] && cc < cb && (n + cc) < N)
                             cbuf[rr][n + cc] <= cbuf[rr][n + cc] + pair_sum[rr*CB + cc];
                 if (last_n) begin
-                    n <= 0; rows_rem <= rows_rem & ~sub;
-                    if ((rows_rem & ~sub) == 0) begin
-                        if (kt + 1 >= nkt) state <= S_DONE;
-                        else begin kt <= kt + 1; rows_rem <= (1 << m_rows) - 1; state <= S_PICK; end
-                    end else state <= S_PICK;
+                    n <= 0;
+                    if (nx_valid) begin kt <= nx_kt; rows_rem <= nx_rows; sub <= nx_pick; end
+                    else state <= S_DONE;
                 end else n <= n + cb;
             end
             S_DONE: begin done <= 1; busy <= 0; state <= S_IDLE; end

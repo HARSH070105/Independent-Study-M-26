@@ -5,6 +5,9 @@
 // accumulates every head that matches it. A subrow owns only MS multipliers (= NMUL/4 in the paper:
 // K registers, K multipliers, radix-K merge tree), so an A row with more than MS nonzeros is processed
 // in passes of MS nonzeros; each pass's merged output is added into the C-row buffer.
+// Pass timing: the next pass's fibers are prefetched while the current pass drains (no bubble between
+// passes). From the 2nd pass on, the partial C fiber produced so far re-enters the merge tree as one
+// extra input fiber (so only MS-1 new A nonzeros per pass) and its coordinates cost merge cycles.
 module trgt_sub #(
     parameter MAXM = 32, MAXK = 32, MAXN = 32,
     parameter DW = 16, ACC = 40,
@@ -31,6 +34,10 @@ module trgt_sub #(
     reg [MAXK-1:0]       amask;                 // fibers merged in the current pass (<= MS)
     reg [MAXK*MAXN-1:0]  rem;                   // remaining (unconsumed) B nonzeros per fiber
     reg signed [ACC-1:0] cbuf [0:MAXN-1];
+    reg [MAXN-1:0] cval;                        // coordinates present in the partial C fiber
+    reg [MAXN-1:0] prem;                        // partial-fiber coordinates not yet re-merged this pass
+    reg firstp;                                 // first pass (no partial fiber yet)
+    initial if (MS < 2) $fatal(1, "trgt_sub: MS must be >= 2 (one slot is needed for the partial fiber)");
 
     // ---- next pass: first MS nonzeros of the remaining A row ----
     integer q, pc;
@@ -38,10 +45,10 @@ module trgt_sub #(
     always @* begin
         pmask = '0; pc = 0;
         for (q = 0; q < MAXK; q = q + 1)
-            if (arem[q] && pc < MS) begin pmask[q] = 1'b1; pc = pc + 1; end
+            if (arem[q] && pc < (firstp ? MS : MS-1)) begin pmask[q] = 1'b1; pc = pc + 1; end
     end
 
-    // ---- merge step: find min head coordinate, accumulate all matching heads ----
+    // ---- merge step: find min head coordinate over the pass fibers AND the partial C fiber ----
     integer k, h, nmin, nmatch;
     reg any;
     reg signed [ACC-1:0] acc;
@@ -55,6 +62,11 @@ module trgt_sub #(
                 if (h < nmin) nmin = h;
                 any = 1;
             end
+        if (prem != 0) begin
+            h = 0; while (!prem[h]) h = h + 1;
+            if (h < nmin) nmin = h;
+            any = 1;
+        end
         if (any)
             for (k = 0; k < MAXK; k = k + 1)
                 if (amask[k] && rem[k*MAXN +: MAXN] != 0 && rem[k*MAXN + nmin]) begin
@@ -63,6 +75,7 @@ module trgt_sub #(
                     nmatch = nmatch + 1;
                 end
     end
+    wire pass_last = !any || (((rem & ~clr) == 0) && ((prem & ~(MAXN'(1) << nmin)) == 0));
 
     integer i, kk, nn;
     always @* for (i = 0; i < MAXN; i = i + 1) c_out[i*ACC +: ACC] = cbuf[i];
@@ -78,14 +91,15 @@ module trgt_sub #(
                 for (nn = 0; nn < MAXN; nn = nn + 1) cbuf[nn] <= 0;
                 for (kk = 0; kk < MAXK; kk = kk + 1)
                     arem[kk] <= (kk < K) && (`GETA(m, kk) != 0);
+                cval <= 0; prem <= 0; amask <= 0; rem <= 0; firstp <= 1;
                 busy <= 1; state <= S_PASS;
             end
-            S_PASS: begin                                   // fetch the heads of the next MS fibers
+            S_PASS: begin                                   // initial fetch of the first MS fiber heads
                 if (pmask == 0) state <= S_DONE;
                 else begin
                     cnt_cycles <= cnt_cycles + 1;
                     cnt_brows  <= cnt_brows + pc;
-                    amask <= pmask; arem <= arem & ~pmask;
+                    amask <= pmask; arem <= arem & ~pmask; firstp <= 0; prem <= 0;
                     for (kk = 0; kk < MAXK; kk = kk + 1)
                         for (nn = 0; nn < MAXN; nn = nn + 1)
                             rem[kk*MAXN + nn] <= pmask[kk] && (nn < N) && (`GETB(kk, nn) != 0);
@@ -93,13 +107,25 @@ module trgt_sub #(
                 end
             end
             S_RUN: begin
-                if (!any) state <= S_PASS;
-                else begin
-                    cnt_cycles <= cnt_cycles + 1;
+                cnt_cycles <= cnt_cycles + 1;
+                if (any) begin
                     cnt_macs   <= cnt_macs + nmatch;
                     cnt_bnnz   <= cnt_bnnz + nmatch;
                     cbuf[nmin] <= cbuf[nmin] + acc;         // adds across passes
-                    rem <= rem & ~clr;
+                    cval[nmin] <= 1'b1;
+                    rem  <= rem & ~clr;
+                    prem <= prem & ~(MAXN'(1) << nmin);
+                end
+                if (pass_last) begin
+                    if (pmask == 0) state <= S_DONE;        // no more A nonzeros
+                    else begin                              // prefetch next pass in the same cycle
+                        cnt_brows <= cnt_brows + pc;
+                        amask <= pmask; arem <= arem & ~pmask;
+                        prem <= any ? (cval | (MAXN'(1) << nmin)) : cval;   // partial fiber re-enters the tree
+                        for (kk = 0; kk < MAXK; kk = kk + 1)
+                            for (nn = 0; nn < MAXN; nn = nn + 1)
+                                rem[kk*MAXN + nn] <= pmask[kk] && (nn < N) && (`GETB(kk, nn) != 0);
+                    end
                 end
             end
             S_DONE: begin done <= 1; busy <= 0; state <= S_IDLE; end

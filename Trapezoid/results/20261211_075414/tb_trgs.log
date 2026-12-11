@@ -1,0 +1,10 @@
+TRGS
+  row=0 K=32 N=32 cycles=2 macs=32 brows=2 bnnz=32 errs=0
+  row=1 K=32 N=32 cycles=8 macs=128 brows=8 bnnz=128 errs=0
+  row=0 K=32 N=32 cycles=10 macs=44 brows=10 bnnz=44 errs=0
+  row=2 K=32 N=32 cycles=8 macs=29 brows=8 bnnz=29 errs=0
+  row=0 K=32 N=32 cycles=64 macs=1024 brows=64 bnnz=1024 errs=0
+  row=0 K=32 N=32 cycles=0 macs=0 brows=0 bnnz=0 errs=0
+  row=3 K=21 N=19 cycles=12 macs=40 brows=12 bnnz=40 errs=0
+TB_TRGS PASS
+/Users/harsh/Desktop/Independent-Study-M-26/Trapezoid/tb_trgs.sv:77: $finish called at 1480000 (1ps)
