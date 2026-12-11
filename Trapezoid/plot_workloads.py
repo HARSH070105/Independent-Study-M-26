@@ -13,7 +13,13 @@ import matplotlib.pyplot as plt
 HERE = Path(__file__).resolve().parent
 d = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "results" / "workloads" / "latest"
 rows = list(csv.DictReader(open(d / "workloads.csv")))
-MODES = ["DENSE", "TRIP", "TRGT", "TRGS"]; COL = dict(DENSE="#888", TRIP="#1f77b4", TRGT="#d62728", TRGS="#2ca02c", TRAPEZOID="#000")
+MODES = ["DENSE", "TRIP", "TRGT", "TRGS"]; # One palette shared with plot_results.py / the LaTeX report: dataflow identity colours are fixed everywhere.
+from matplotlib.colors import LinearSegmentedColormap
+COL = dict(DENSE="#2a78d6", TRIP="#eb6834", TRGT="#1baf7a", TRGS="#6250d6", TRAPEZOID="#0b0b0b")
+SEQ = ["#e8f1fc", "#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]   # blue sequential (magnitude)
+CMAP = LinearSegmentedColormap.from_list("seqblue", SEQ)
+plt.rcParams.update({"axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#c3c2b7", "axes.labelcolor": "#52514e",
+                     "xtick.color": "#52514e", "ytick.color": "#52514e", "axes.titlecolor": "#0b0b0b", "figure.facecolor": "#fcfcfb", "axes.facecolor": "#fcfcfb"})
 COLUMN = "roofline_cycles_est"   # max(compute cycles, off-chip words / BW); use cycles_est for compute-only
 W = defaultdict(dict)
 for r in rows:
@@ -29,8 +35,9 @@ gm = lambda x: float(np.exp(np.mean(np.log(np.maximum(x, 1e-9)))))
 # 1. geomean speedup by kind
 fig, ax = plt.subplots(figsize=(10, 4.5)); series = MODES[1:] + ["TRAPEZOID"]; w = 0.2
 for i, s in enumerate(series):
-    ax.bar(np.arange(len(kinds)) + i * w, [gm([v["spd"][s] for v in W.values() if v["meta"]["kind"] == k]) for k in kinds], w, label=s, color=COL[s])
-ax.axhline(1, c="k", lw=.5); ax.set_xticks(np.arange(len(kinds)) + 1.5 * w); ax.set_xticklabels(kinds)
+    bars = ax.bar(np.arange(len(kinds)) + i * w, [gm([v["spd"][s] for v in W.values() if v["meta"]["kind"] == k]) for k in kinds], w, label=s, color=COL[s])
+    ax.bar_label(bars, fmt="%.1f", fontsize=7, padding=1.5, color="#52514e")
+ax.axhline(1, c="#898781", lw=.8, ls="--"); ax.set_xticks(np.arange(len(kinds)) + 1.5 * w); ax.set_xticklabels(kinds)
 ax.set_ylabel("geomean speedup vs Dense IP"); ax.set_title("Trapezoid on real-model workloads (best-of-4 dataflows = Trapezoid)"); ax.legend()
 fig.tight_layout(); fig.savefig(d / "fig_wl_speedup_by_kind.png", dpi=150); plt.close(fig)
 
@@ -61,7 +68,7 @@ for n in show[:12]:
     for a_, (X, t) in zip(axs[:2], [(z["A"], "A (stationary/left)"), (z["B"], "B (streamed/right)")]):
         sub = (X != 0)[:256, :256].astype(float); h, wd = sub.shape; f = max(1, h // 64, wd // 64)
         sub = sub[: h // f * f, : wd // f * f].reshape(h // f, f, wd // f, f).mean((1, 3))
-        a_.imshow(sub, cmap="Blues", vmin=0, vmax=1, aspect="auto"); a_.set_title(f"{t}: nnz map (density {float((X!=0).mean()):.2f})", fontsize=9)
+        a_.imshow(sub, cmap=CMAP, vmin=0, vmax=1, aspect="auto"); a_.set_title(f"{t}: nnz map (density {float((X!=0).mean()):.2f})", fontsize=9)
     axs[2].bar(MODES, [W[n][m] for m in MODES], color=[COL[m] for m in MODES]); axs[2].set_ylabel("est. cycles"); axs[2].set_title(f"best: {W[n]['best']} ({W[n]['spd']['TRAPEZOID']:.1f}x)", fontsize=9)
     fig.suptitle(n, fontsize=10); fig.tight_layout(); fig.savefig(d / f"fig_wl_flow_{n}.png", dpi=110); plt.close(fig)
 # 5. DeepSeek-style sparse attention: speedup vs top-k density (P x V), idx = emulated lightning indexer, oracle = true top-k
@@ -73,7 +80,7 @@ for ax, sel in zip(axs, ["idx", "oracle"]):
             vs = [v for n, v in W.items() if n.startswith("pv_") and n.endswith("_" + key)]
             if vs: xs.append(lab); ys.append(gm([v["spd"][md] for v in vs]))
         ax.plot(xs, ys, marker="o", label=md, color=COL[md])
-    ax.set_title(f"attention P x V, top-k via {sel}"); ax.set_xlabel("selected keys / context"); ax.axhline(1, c="k", lw=.5); ax.grid(alpha=.3)
+    ax.set_title(f"attention P x V, top-k via {sel}"); ax.set_xlabel("selected keys / context"); ax.axhline(1, c="#898781", lw=.8, ls="--"); ax.grid(alpha=.3)
 axs[0].set_ylabel("geomean speedup vs Dense IP"); axs[0].legend()
 fig.suptitle("DeepSeek Sparse Attention pattern on Trapezoid (emulated DSA on real small-model Q/K/V)"); fig.tight_layout()
 fig.savefig(d / "fig_wl_dsa_attention.png", dpi=150); plt.close(fig)

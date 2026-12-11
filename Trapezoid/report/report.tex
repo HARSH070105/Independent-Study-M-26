@@ -1,6 +1,7 @@
 \documentclass[11pt,a4paper]{article}
 \usepackage[margin=2.3cm]{geometry}
-\usepackage{graphicx,booktabs,amsmath,amssymb,xcolor,float,enumitem,longtable,array}
+\usepackage[table]{xcolor}
+\usepackage{graphicx,booktabs,amsmath,amssymb,float,enumitem,longtable,array}
 \usepackage{caption,subcaption,listings}
 \usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!60!black,citecolor=blue!50!black]{hyperref}
 \graphicspath{{figs/}{figs/paper/}}
@@ -9,6 +10,8 @@
 \setlength{\parskip}{2pt}\setlength{\emergencystretch}{3em}\setlength{\floatsep}{8pt plus 2pt minus 2pt}\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}\setlength{\intextsep}{8pt plus 2pt minus 2pt}
 \renewcommand{\topfraction}{0.9}\renewcommand{\bottomfraction}{0.9}\renewcommand{\textfraction}{0.1}\renewcommand{\floatpagefraction}{0.8}
 \lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,numbers=left,numberstyle=\tiny,columns=fullflexible,keywordstyle=\color{blue!60!black},commentstyle=\color{green!40!black},language=Verilog,morekeywords={always,module,endmodule,function,endfunction,automatic,parameter,localparam}}
+\definecolor{cDense}{HTML}{2a78d6}\definecolor{cTrIP}{HTML}{eb6834}\definecolor{cTrGT}{HTML}{1baf7a}\definecolor{cTrGS}{HTML}{6250d6}
+\newcommand{\key}{\textbf{\textcolor{cDense}{\rule{1.2ex}{1.2ex}\,Dense IP}\quad\textcolor{cTrIP}{\rule{1.2ex}{1.2ex}\,TrIP}\quad\textcolor{cTrGT}{\rule{1.2ex}{1.2ex}\,TrGT}\quad\textcolor{cTrGS}{\rule{1.2ex}{1.2ex}\,TrGS}}}
 \newcommand{\nnz}{\mathrm{nnz}}
 \newcommand{\density}{d}
 \newcommand{\repo}{\url{https://github.com/HARSH070105/Independent-Study-M-26}}
@@ -275,6 +278,7 @@ U=\frac{\text{effMACs}}{T\cdot N_{rows}\cdot N_{mul}}\qquad(N_{rows}N_{mul}=64),
 where effMACs counts only nonzero$\times$nonzero products (so Dense IP is charged for its zero multiplications).
 
 \subsection{Speed-up and dataflow choice}
+\noindent\textbf{Colour key used in every figure and table of this report:} \key. Blue-ramp shading in a table cell encodes magnitude (darker = larger); bars inside table cells are drawn to scale with the printed number.\par\smallskip
 \begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3.2pt}
 \begin{subtable}{0.48\linewidth}\centering\input{tables/spd_TRIP.tex}\caption{TrIP}\end{subtable}\hfill
 \begin{subtable}{0.48\linewidth}\centering\input{tables/spd_TRGT.tex}\caption{TrGT}\end{subtable}\\[6pt]
@@ -353,9 +357,9 @@ where the paper's bandwidth-to-MAC ratio is scaled to our 64 MACs, and
 \textbf{All speed-ups reported below include this roofline} (``Trapezoid'' = best of the four modes per workload, as the paper does for multi-dataflow designs). It matters: in 548 of 2\,496 workload$\times$mode runs (22\%) the memory term exceeds the compute term, concentrated in the sparse modes on very sparse operands (Table~\ref{tab:roof}). The roofline is an \emph{estimate}: compulsory traffic only, perfect on-chip reuse inside a workload, a single scalar bandwidth.
 
 \subsection{Results}
-\begin{table}[!htb]\centering\small\input{tables/wl_roof.tex}
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3pt}\input{tables/wl_roof.tex}
 \caption{Effect of the memory roofline on the best-of-four speed-up over Dense IP. Sparse attention $P\times V$ is the most memory-bound (57\% of sparse-mode runs): with compute only it would reach $7.8\times$, but only $3.4\times$ survives once operand traffic at 2 words/cycle is charged---the memory-bound behaviour the paper describes for sparse workloads, and the regime where TrGT/TrGS's lower-traffic formats matter.}\label{tab:roof}\end{table}
-\begin{table}[!htb]\centering\small\input{tables/wl_kind.tex}
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3pt}\input{tables/wl_kind.tex}
 \caption{Geometric-mean speed-up over Dense IP (same array) by workload type. $n$ = workloads, gm $d_A$/$d_B$ = geometric-mean densities of the operands.}\label{tab:kind}\end{table}
 \begin{figure}[!htb]\centering
 \begin{subfigure}{0.58\linewidth}\includegraphics[width=\linewidth]{fig_wl_speedup_by_kind.png}\caption{Speed-up by workload type}\end{subfigure}\hfill
@@ -365,19 +369,19 @@ where the paper's bandwidth-to-MAC ratio is scaled to our 64 MACs, and
 \caption{Per-workload speed-up versus combined density $d_Ad_B$ (log--log). Speed-up grows as $d_Ad_B$ falls until TrIP's packing floor; TrGT overtakes at the lowest densities.}\end{figure}
 
 \paragraph{Pruned weights and thresholded activations.}
-\begin{table}[!htb]\centering\small
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3pt}
 \input{tables/wl_weightvar.tex}\\[4pt]
 \input{tables/wl_actvar.tex}
 \caption{Speed-up over Dense IP by sparsity variant (top: weights, dense / $n{:}m$ 2:4 / unstructured 50, 70, 90, 95\%; bottom: activation thresholds). TrIP is the winner in every row.}\end{table}
 Speed-up rises steadily with pruning: unpruned weights give only $1.16\times$ (activations are $\sim$86\% dense, so TrIP gains little), $50\%$ pruning $1.6\times$, $90\%$ $3.9\times$ and $95\%$ $4.2\times$. 2:4 structured sparsity ($d_A=0.5$) gives $2.2\times$---better than 50\% unstructured ($1.6\times$)---because the fixed per-group nonzero count makes the rows balanced, which the greedy row-subset packing exploits. Thresholding activations to 90\% zeros gives $3.9\times$. Workloads with \emph{both} operands sparse (weights 50/90\% $\times$ activations) average $4.8\times$, exactly the MS$\times$MS regime where the paper says Trapezoid ``particularly shines''.
 
 \paragraph{Per model.}
-\begin{table}[!htb]\centering\small\input{tables/wl_model.tex}
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3pt}\input{tables/wl_model.tex}
 \caption{Speed-up by model (all workload types pooled).}\end{table}
 The three models behave similarly (TrIP $2.4$--$2.6\times$ overall); Qwen and TinyLlama have the most DSA-attention cases where TrGT wins (10 and 17 respectively) because their attention maps are the sparsest after top-$k$.
 
 \paragraph{DeepSeek-style sparse attention.}
-\begin{table}[!htb]\centering\small\input{tables/wl_dsa.tex}
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{3pt}\input{tables/wl_dsa.tex}
 \caption{$P\times V$ speed-up over Dense IP versus top-$k$ density (idx = emulated indexer, oracle = true top-$k$). Mask density $\approx$ attention matrix density $d_A$.}\label{tab:dsa}\end{table}
 \begin{figure}[!htb]\centering\includegraphics[width=\linewidth]{fig_wl_dsa_attention.png}
 \caption{DSA-pattern attention $P\times V$ on Trapezoid. Dense causal attention is already $\sim1.35\times$ faster with TrIP (causal mask $\Rightarrow$ $d_A\approx0.68$); selecting 12.5\% $\to$ 3.1\% of keys raises the best-dataflow speed-up to $4.5\times\to5.3\times$ (emulated indexer) or $2.7\times\to3.7\times$ (oracle). For the emulated-indexer masks TrGT's geometric-mean speed-up exceeds TrIP's at all three densities (e.g.\ $4.55\times$ vs $4.03\times$ at 3.1\%), while for oracle masks TrIP stays ahead.}\end{figure}

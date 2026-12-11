@@ -1,8 +1,8 @@
-\begin{tabular}{lrrrr}\toprule
-kind & n & compute-only & with roofline & \% sparse-mode runs memory-bound\\\midrule
-activation & 36 & 2.37$\times$ & 2.36$\times$ & 6\% \\
-attn\_pv & 168 & 7.83$\times$ & 3.41$\times$ & 57\% \\
-attn\_qk & 24 & 1.25$\times$ & 1.23$\times$ & 6\% \\
-dual\_sparse & 18 & 6.40$\times$ & 4.80$\times$ & 35\% \\
-weight & 378 & 2.93$\times$ & 2.37$\times$ & 20\% \\
+\begin{tabular}{lr|l|l|l}\toprule
+kind & n & compute-only & with roofline & sparse-mode runs memory-bound \\\midrule
+activation & 36 & 2.37$\times$ \textcolor[HTML]{9ec5f4}{\rule{0.32cm}{0.9ex}} & 2.36$\times$ \textcolor[HTML]{256abf}{\rule{0.32cm}{0.9ex}} & \cellcolor[HTML]{dceafc}6\% \\
+attn\_pv & 168 & 7.83$\times$ \textcolor[HTML]{9ec5f4}{\rule{1.05cm}{0.9ex}} & 3.41$\times$ \textcolor[HTML]{256abf}{\rule{0.46cm}{0.9ex}} & \cellcolor[HTML]{3a87e5}\textcolor{white}{57\%} \\
+attn\_qk & 24 & 1.25$\times$ \textcolor[HTML]{9ec5f4}{\rule{0.17cm}{0.9ex}} & 1.23$\times$ \textcolor[HTML]{256abf}{\rule{0.16cm}{0.9ex}} & \cellcolor[HTML]{deebfc}6\% \\
+dual\_sparse & 18 & 6.40$\times$ \textcolor[HTML]{9ec5f4}{\rule{0.86cm}{0.9ex}} & 4.80$\times$ \textcolor[HTML]{256abf}{\rule{0.64cm}{0.9ex}} & \cellcolor[HTML]{87b7f0}35\% \\
+weight & 378 & 2.93$\times$ \textcolor[HTML]{9ec5f4}{\rule{0.39cm}{0.9ex}} & 2.37$\times$ \textcolor[HTML]{256abf}{\rule{0.32cm}{0.9ex}} & \cellcolor[HTML]{b9d6f8}20\% \\
 \bottomrule\end{tabular}
